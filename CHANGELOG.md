@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Read legacy Composer conversations stored inline in `composerData.conversation` when separate
+  bubble rows are absent. Listing, search, export and backup reads now use the original messages
+  and IDs instead of workspace title placeholders ([#42](https://github.com/S2thend/cursor-history/issues/42)).
+
 ### Changed
 
 - Backups, the CLI, and the local web UI now share the installed package version read from

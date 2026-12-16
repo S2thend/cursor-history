@@ -55,6 +55,7 @@ import { resolveSourceReadLimits } from './source-read-limits.js';
 import {
   createComposerSqliteBudget,
   forEachBoundedComposerValue,
+  hasInlineComposerPayload,
   readBoundedComposerValueByKey,
 } from './composer-sqlite.js';
 import { IoObserverError, type OperationIoContext } from './io-observer.js';
@@ -453,11 +454,8 @@ function inspectComposerDatabase(
 }
 
 /**
- * Project only stable Composer IDs that have at least one global bubble. Values
- * (titles/messages/tools) are never decoded for manifest membership. A composerData-only record is
- * metadata, not a complete global conversation, and must not make a scoped backup invent an empty
- * addressable session that live discovery would reject. Key bytes remain bounded and paginated by
- * Source Read Limits.
+ * Project stable IDs with separate bubbles or a legacy inline conversation.
+ * Keep titles and message bodies inside SQLite during manifest discovery.
  */
 function inspectGlobalComposerPayloadIds(
   dbPath: string,
@@ -471,6 +469,7 @@ function inspectGlobalComposerPayloadIds(
       resolveSourceReadLimits(readOptions.sourceReadLimits)
     );
     const ids = new Set<string>();
+    const composerIds = new Set<string>();
     const pageRows = budget.limits.sqlitePageRows;
     let afterRowId: string | null = null;
     while (true) {
@@ -482,7 +481,7 @@ function inspectGlobalComposerPayloadIds(
             `SELECT CAST(rowid AS TEXT) AS rowId,
                length(CAST(key AS BLOB)) AS keyByteLength
              FROM cursorDiskKV
-             WHERE key LIKE 'bubbleId:%'
+             WHERE (key LIKE 'bubbleId:%' OR key LIKE 'composerData:%')
                AND (? IS NULL OR rowid > ?)
              ORDER BY rowid ASC LIMIT ?`
           )
@@ -524,9 +523,17 @@ function inspectGlobalComposerPayloadIds(
         budget.admitDecodedValue(keyBytes);
         const bubble = /^bubbleId:([^:]+):/u.exec(projected.key)?.[1];
         if (bubble) ids.add(bubble);
+        if (projected.key.startsWith('composerData:')) {
+          composerIds.add(projected.key.slice('composerData:'.length));
+        }
       }
       afterRowId = metadata[metadata.length - 1]!.rowId;
       if (rows.length < pageRows) break;
+    }
+    for (const id of composerIds) {
+      if (id && !ids.has(id) && hasInlineComposerPayload(db, id, budget, readOptions.signal)) {
+        ids.add(id);
+      }
     }
     return ids;
   } catch (error) {

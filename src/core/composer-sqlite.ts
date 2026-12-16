@@ -248,6 +248,76 @@ export function getBoundedComposerMetadataByKey(
 }
 
 /**
+ * Probe a legacy global counterpart for a manifest or a scope that permits
+ * membership only. SQLite returns one flag, never the conversation or title.
+ * Match inlineComposerConversation's shape, identity and content checks. A
+ * header-only or malformed array must not create a phantom workspace link.
+ */
+export function hasInlineComposerPayload(
+  db: Database,
+  id: string,
+  budget: SqliteSourceReadBudget,
+  signal?: AbortSignal
+): boolean {
+  const metadata = getBoundedComposerMetadataByKey(
+    db,
+    'cursorDiskKV',
+    `composerData:${id}`,
+    budget,
+    signal
+  );
+  if (!metadata) return false;
+  throwIfAborted(signal);
+  const row = db
+    .prepare(
+      `SELECT CASE WHEN json_valid(value) THEN
+         json_type(value, '$.conversation') = 'array' AND (
+           WITH turns AS (
+             SELECT key AS ordinal, CASE WHEN type = 'object' THEN value END AS turn,
+                    char(9,10,11,12,13,32) AS whitespace
+             FROM json_each(cursorDiskKV.value, '$.conversation')
+           ), messages AS (
+             SELECT
+               CASE WHEN json_type(turn, '$.type') IN ('integer', 'real')
+                   AND json_extract(turn, '$.type') IN (1, 2)
+                   AND coalesce(json_type(turn, '$.bubbleId'), 'null') IN ('text', 'null')
+                   AND (coalesce(json_type(turn, '$.codeBlocks'), 'null') = 'null'
+                     OR (json_type(turn, '$.codeBlocks') = 'array' AND NOT EXISTS (
+                       SELECT 1 FROM json_each(turn, '$.codeBlocks') WHERE type <> 'object'
+                     )))
+                 THEN coalesce(nullif(json_extract(turn, '$.bubbleId'), ''), 'msg:' || ordinal)
+               END AS id,
+               CASE WHEN json_type(turn, '$.text') = 'text' THEN trim(json_extract(turn, '$.text'), whitespace)
+                 WHEN coalesce(json_type(turn, '$.text'), 'null') = 'null'
+                  AND json_type(turn, '$.content') = 'text' THEN trim(json_extract(turn, '$.content'), whitespace)
+               END AS body,
+               (json_type(turn, '$.thinking.text') = 'text'
+                 AND trim(json_extract(turn, '$.thinking.text'), whitespace) <> '')
+               OR (json_type(turn, '$.toolFormerData.name') = 'text'
+                 AND trim(json_extract(turn, '$.toolFormerData.name'), whitespace) <> '')
+               OR EXISTS (
+                 SELECT 1 FROM json_each(turn, '$.codeBlocks') AS block
+                 WHERE CASE WHEN block.type = 'object' THEN
+                   json_type(block.value, '$.content') = 'text'
+                   AND trim(json_extract(block.value, '$.content'), whitespace) <> ''
+                 END
+               ) AS rich
+             FROM turns
+           )
+           SELECT count(*) = count(DISTINCT id)
+              AND count(*) = count(CASE WHEN body IS NOT NULL OR rich THEN 1 END)
+              AND max(body <> '' OR rich)
+           FROM messages
+         )
+       END AS hasInline FROM cursorDiskKV
+       WHERE rowid = ? AND key = ? COLLATE BINARY AND length(CAST(value AS BLOB)) = ?`
+    )
+    .get(metadata.rowId, metadata.key, metadata.byteLength) as { hasInline?: unknown } | undefined;
+  throwIfAborted(signal);
+  return sqliteBoolean(row?.hasInline) === true;
+}
+
+/**
  * One key from a catalog scan that never materializes payloads.
  *
  * Session discovery, bubble counting, and native ID-spelling collection consume

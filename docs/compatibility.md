@@ -177,6 +177,13 @@ It does **not** identify the current representation. Additive `resolvedSource` (
 v0.17 source literals remain accepted temporarily by TypeScript declarations, but corrective
 runtime output uses the two fidelity values above.
 
+For Composer sessions, separate `bubbleId:<session-id>:<bubble-id>` rows take precedence. When
+there are no separate rows, older Cursor versions may have stored the entire conversation in the
+`conversation` array of `composerData:<session-id>`. A valid inline conversation uses the same
+message projection, identity rules and [timestamp provenance](#timestamp-provenance) as separate
+rows. Its array order is preserved. The reader never appends a stale inline snapshot to a newer
+stream. Empty, header-only or malformed arrays cannot establish a complete conversation.
+
 Resolution role arrays summarize physical contributors, not mutually exclusive logical states. A
 role can therefore appear in both `loadedSourceRoles` and `omittedSourceRoles` or
 `failedSourceRoles` when one representation/occurrence loaded and another did not;
@@ -188,8 +195,8 @@ metadata-only Composer workspace inventory with its own independently validated 
 An existing v1 reader may ignore this additive field. The inventory records
 (workspace path, sorted materialized native UUIDs, verified global-counterpart UUIDs, and verified
 workspace-linked global-only UUIDs) so the selected workspace can be planned without extracting
-another workspace database. Workspace-linked IDs are admitted only when matching key-only metadata
-exists in the snapshotted global DB, so stale/phantom pointers are not surfaced. The shared
+another workspace database. Workspace-linked IDs require a matching bubble key or evidence of an
+inline message in the snapshotted global DB. The inventory contains only IDs and paths. The shared
 `globalStorage/state.vscdb` entry is never extracted under a
 workspace scope, even with cross-workspace opt-in, because it contains unrelated UUID payloads; a
 workspace-database view is returned as explicit `workspace-fallback`/partial with the global source

@@ -78,6 +78,7 @@ import {
   forEachBoundedComposerMetadata,
   forEachBoundedComposerValue,
   getBoundedComposerMetadataByKey,
+  hasInlineComposerPayload,
   readBoundedComposerValueByKey,
   readFirstBoundedComposerBubbleValueByExactPrefix,
   type ComposerSqliteMetadata,
@@ -120,6 +121,7 @@ import {
 import {
   isValidTimestamp,
   isDirectMessageTimestampSource,
+  type TimestampedMessageLike,
   resolveMessageTimestamps,
   resolveSessionTimestamps,
   type ResolvedSessionTimestamps,
@@ -492,25 +494,25 @@ function composerMetadataTimestamps(
   };
 }
 
-function composerMetadataTimestampsFromJson(value: string | undefined): SessionMetadataTimestamps {
-  if (!value) return {};
+function parseGlobalComposerData(value: string | undefined): Record<string, unknown> | undefined {
+  if (!value) return undefined;
   try {
     const parsed = JSON.parse(value) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return composerMetadataTimestamps(parsed as Record<string, unknown>);
-  } catch {
-    return {};
+    return isRecord(parsed) ? parsed : undefined;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return undefined;
   }
 }
 
 function composerMetadataTimestampsForSummary(
-  value: string | undefined,
+  data: Record<string, unknown> | undefined,
   summary: Pick<
     ChatSessionSummary,
     'createdAt' | 'createdAtSource' | 'lastUpdatedAt' | 'lastUpdatedAtSource'
   >
 ): SessionMetadataTimestamps {
-  const stored = composerMetadataTimestampsFromJson(value);
+  const stored = composerMetadataTimestamps(data ?? {});
   return {
     createdAt:
       stored.createdAt ??
@@ -793,6 +795,31 @@ export function extractToolCalls(data: Record<string, unknown>): ToolCall[] | un
   return [toolCall];
 }
 
+/** Both historical inline objects and separate SQLite rows use Cursor's bubble format. */
+function mapBubbleData(rawData: Record<string, unknown>, fallbackId: string | null): BubbleMessage {
+  const data = rawData as RawBubbleData & {
+    bubbleId?: string;
+    createdAt?: string;
+    type?: number;
+  };
+  const bubbleType = typeof data.type === 'number' ? data.type : undefined;
+  const extractedContent = extractBubbleText(rawData);
+  return {
+    id: data.bubbleId ?? fallbackId,
+    role: bubbleType === 2 ? 'assistant' : 'user',
+    content: extractedContent.length > 0 ? extractedContent : '[empty message]',
+    timestamp: extractTimestamp(data),
+    timestampSource: extractTimestampSource(data),
+    codeBlocks: [],
+    toolCalls: extractToolCalls(rawData),
+    tokenUsage: extractTokenUsage(data),
+    model: extractModelInfo(data),
+    durationMs: extractTimingInfo(data),
+    metadata: bubbleType !== undefined ? { bubbleType } : undefined,
+    source: 'composer',
+  };
+}
+
 export function mapBubbleToMessage(row: BubbleRow): BubbleMessage {
   const corruptedMessage = (): BubbleMessage => ({
     id: getBubbleRowId(row.key),
@@ -819,51 +846,78 @@ export function mapBubbleToMessage(row: BubbleRow): BubbleMessage {
   }
 
   try {
-    const data = rawData as RawBubbleData & {
-      bubbleId?: string;
-      createdAt?: string;
-      type?: number;
-    };
-    const bubbleType = typeof data.type === 'number' ? data.type : undefined;
-    const extractedContent = extractBubbleText(rawData);
-    const metadata =
-      bubbleType !== undefined
-        ? {
-            bubbleType,
-          }
-        : undefined;
-
-    return {
-      id: data.bubbleId ?? getBubbleRowId(row.key),
-      role: bubbleType === 2 ? 'assistant' : 'user',
-      content: extractedContent.length > 0 ? extractedContent : '[empty message]',
-      timestamp: extractTimestamp(data),
-      timestampSource: extractTimestampSource(data),
-      codeBlocks: [],
-      toolCalls: extractToolCalls(rawData),
-      tokenUsage: extractTokenUsage(data),
-      model: extractModelInfo(data),
-      durationMs: extractTimingInfo(data),
-      metadata,
-      source: 'composer',
-    };
+    return mapBubbleData(rawData, getBubbleRowId(row.key));
   } catch (error) {
     debugLogStorage(`Failed to map bubble row ${row.key}: ${getErrorMessage(error)}`);
     return corruptedMessage();
   }
 }
 
+/**
+ * A legacy conversation is a complete, ordered array, not a list of headers.
+ * Preserve empty turns within a conversation (e.g. an interrupted reply), but
+ * never promote a header-only, malformed or entirely empty record to complete.
+ */
+function inlineComposerConversation(
+  data: Record<string, unknown> | undefined,
+  signal?: AbortSignal
+): Record<string, unknown>[] | undefined {
+  const items = data?.['conversation'];
+  if (!Array.isArray(items) || items.length === 0) return undefined;
+  let hasContent = false;
+  const ids = new Set<string>();
+  for (const [index, item] of items.entries()) {
+    throwIfReadAborted(signal);
+    if (!isRecord(item) || (item.type !== 1 && item.type !== 2)) return undefined;
+    if (item.bubbleId != null && typeof item.bubbleId !== 'string') return undefined;
+    if (
+      item.codeBlocks != null &&
+      (!Array.isArray(item.codeBlocks) || !item.codeBlocks.every(isRecord))
+    )
+      return undefined;
+    const id = item.bubbleId || `msg:${index}`;
+    if (ids.has(id)) return undefined;
+    ids.add(id);
+    const text = item.text ?? item.content;
+    const hasBody =
+      (typeof text === 'string' && text.trim().length > 0) ||
+      (isRecord(item.toolFormerData) &&
+        typeof item.toolFormerData.name === 'string' &&
+        !!item.toolFormerData.name.trim()) ||
+      (Array.isArray(item.codeBlocks) &&
+        item.codeBlocks.some(
+          (block) =>
+            isRecord(block) && typeof block.content === 'string' && block.content.trim().length > 0
+        )) ||
+      !!extractThinkingText(item);
+    if (!hasBody && typeof text !== 'string') return undefined;
+    hasContent ||= hasBody;
+  }
+  return hasContent ? items : undefined;
+}
+
 interface ComposerBubbleProjection extends ResolvedSessionTimestamps {
   messages: Message[];
+  usage?: SessionUsage;
+  activeBranchBubbleIds?: string[];
 }
 
 function resolveBubbleMessages(
   bubbleRows: BubbleRow[],
-  composerMetadata: SessionMetadataTimestamps = {}
+  data: Record<string, unknown> | undefined,
+  composerMetadata: SessionMetadataTimestamps,
+  signal?: AbortSignal
 ): ComposerBubbleProjection {
-  const messages = resolveComposerMessageIdentities(
-    bubbleRows.map((row) => mapBubbleToMessage(row)) as Message[]
-  );
+  // Never concatenate two representations. A separate stream supersedes the
+  // older inline snapshot, including for native IDs which appear in both.
+  const bubbles =
+    bubbleRows.length > 0
+      ? bubbleRows.map(mapBubbleToMessage)
+      : (inlineComposerConversation(data, signal) ?? []).map((bubble) => {
+          throwIfReadAborted(signal);
+          return mapBubbleData(bubble, null);
+        });
+  const messages = resolveComposerMessageIdentities(bubbles as Message[]);
   const sessionTimestamps = resolveSessionTimestamps({
     view: 'composer-backed',
     composerMetadata,
@@ -873,53 +927,21 @@ function resolveBubbleMessages(
     timestamp: sessionTimestamps.createdAt,
     source: sessionTimestamps.createdAtSource,
   });
-  return { ...sessionTimestamps, messages };
+  return {
+    ...sessionTimestamps,
+    messages,
+    usage: data ? extractSessionUsage(data, messages) : undefined,
+    activeBranchBubbleIds: extractActiveBranchBubbleIds(data),
+  };
 }
 
-function parseComposerSessionUsage(
-  composerDataValue: string | undefined,
-  messages: Array<{ tokenUsage?: TokenUsage }>
-): SessionUsage | undefined {
-  if (!composerDataValue) {
-    return undefined;
-  }
-
-  try {
-    const composerData = JSON.parse(composerDataValue) as RawComposerData;
-    return extractSessionUsage(composerData, messages);
-  } catch {
-    return undefined;
-  }
-}
-
-function extractActiveBranchBubbleIds(composerDataValue: string | undefined): string[] | undefined {
-  if (!composerDataValue) {
-    return undefined;
-  }
-
-  try {
-    const composerData = JSON.parse(composerDataValue) as RawComposerData;
-    if (!Array.isArray(composerData.fullConversationHeadersOnly)) {
-      return undefined;
-    }
-
-    const bubbleIds = composerData.fullConversationHeadersOnly.flatMap((header) => {
-      if (!header || typeof header !== 'object') {
-        return [];
-      }
-
-      const bubbleId = (header as { bubbleId?: unknown }).bubbleId;
-      if (typeof bubbleId !== 'string' || bubbleId.trim().length === 0) {
-        return [];
-      }
-
-      return [bubbleId];
-    });
-
-    return bubbleIds.length > 0 ? bubbleIds : undefined;
-  } catch {
-    return undefined;
-  }
+function extractActiveBranchBubbleIds(data: RawComposerData | undefined): string[] | undefined {
+  if (!Array.isArray(data?.fullConversationHeadersOnly)) return undefined;
+  const bubbleIds = data.fullConversationHeadersOnly.flatMap((header) => {
+    const id = isRecord(header) ? header.bubbleId : undefined;
+    return typeof id === 'string' && id.trim().length > 0 ? [id] : [];
+  });
+  return bubbleIds.length > 0 ? bubbleIds : undefined;
 }
 
 // ============================================================================
@@ -1589,9 +1611,8 @@ export async function findWorkspaces(
   const workspaces: Workspace[] = [];
   let globalDb: Database | null = null;
   let globalDbChecked = false;
-  let globalDbAvailable = false;
   let globalComposerRecords: GlobalComposerRecord[] = [];
-  let globalBubbleCounts = new Map<string, number>();
+  let globalCatalog: ReturnType<typeof createGlobalComposerLookup> | undefined;
   let globalComposerIdSpellings: ReadonlyMap<string, readonly string[]> = new Map();
   const globalCatalogBudget = createComposerSqliteBudget(
     resolveSourceReadLimits(operationOptions.sourceReadLimits)
@@ -1718,8 +1739,7 @@ export async function findWorkspaces(
             const tableCheck = globalDb
               .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='cursorDiskKV'")
               .get();
-            globalDbAvailable = Boolean(tableCheck);
-            if (globalDbAvailable) {
+            if (tableCheck) {
               globalComposerIdSpellings = loadGlobalComposerIdSpellings(
                 globalDb,
                 globalCatalogBudget,
@@ -1731,23 +1751,24 @@ export async function findWorkspaces(
                   globalCatalogBudget,
                   operationOptions.signal
                 );
-                globalBubbleCounts = loadGlobalBubbleCounts(
-                  globalDb,
-                  globalCatalogBudget,
-                  operationOptions.signal
-                );
               }
+              globalCatalog = createGlobalComposerLookup(
+                globalDb,
+                operationOptions.workspaceFilterPath ? undefined : globalComposerRecords,
+                globalCatalogBudget,
+                operationOptions.signal
+              );
             }
           } catch (error) {
             if (shouldPropagateReadFailure(error)) throw error;
             closeDatabase(globalDb);
             globalDb = null;
-            globalDbAvailable = false;
+            globalCatalog = undefined;
           }
         }
       }
 
-      if (globalDb && globalDbAvailable) {
+      if (globalDb && globalCatalog) {
         const workspaceForGlobalMatch: Workspace = {
           id: entry.name,
           path: workspacePath,
@@ -1755,8 +1776,7 @@ export async function findWorkspaces(
           sessionCount,
         };
 
-        // Selected + pointer IDs are only counted when they resolve to a real
-        // global composer with bubbles, so non-composer GUIDs never inflate counts.
+        // Selected IDs and pane pointers must resolve to a real conversation.
         for (const composerId of [...selectedIds, ...pointerIds]) {
           const logicalId = logicalSessionIdKey(composerId);
           if (seenComposerIds.has(logicalId)) continue;
@@ -1764,19 +1784,7 @@ export async function findWorkspaces(
             globalComposerIdSpellings.get(logicalId),
             [composerId]
           );
-          const bubbleCount = operationOptions.workspaceFilterPath
-            ? exactGlobalId
-              ? countGlobalComposerBubbles(
-                  globalDb,
-                  exactGlobalId,
-                  globalCatalogBudget,
-                  operationOptions.signal
-                )
-              : 0
-            : exactGlobalId
-              ? (globalBubbleCounts.get(exactGlobalId) ?? 0)
-              : 0;
-          if (bubbleCount > 0) {
+          if (exactGlobalId && globalCatalog.hasPayload(exactGlobalId)) {
             seenComposerIds.add(logicalId);
             sessionCount++;
           }
@@ -1795,16 +1803,7 @@ export async function findWorkspaces(
               globalComposerIdSpellings.get(logicalId),
               [composerId]
             );
-            if (
-              !exactGlobalId ||
-              countGlobalComposerBubbles(
-                globalDb,
-                exactGlobalId,
-                globalCatalogBudget,
-                operationOptions.signal
-              ) <= 0
-            )
-              continue;
+            if (!exactGlobalId || !globalCatalog.hasPayload(exactGlobalId)) continue;
             seenComposerIds.add(logicalId);
             sessionCount++;
           }
@@ -1812,12 +1811,9 @@ export async function findWorkspaces(
 
         if (!operationOptions.workspaceFilterPath) {
           for (const summary of getGlobalComposerSummariesForWorkspace(
-            globalDb,
             workspaceForGlobalMatch,
             globalComposerRecords,
-            globalBubbleCounts,
-            globalCatalogBudget,
-            operationOptions.signal
+            globalCatalog
           )) {
             const logicalId = logicalSessionIdKey(summary.id);
             if (seenComposerIds.has(logicalId)) continue;
@@ -2059,42 +2055,53 @@ function buildGlobalComposerSummary(
   db: Database,
   composerId: string,
   composerData: Record<string, unknown>,
-  options?: { bubbleCount?: number; includePreview?: boolean },
-  budget = createComposerSqliteBudget(),
+  options: { bubbleCount: number; includePreview?: boolean },
+  budget: ReturnType<typeof createComposerSqliteBudget>,
   signal?: AbortSignal
 ): GlobalComposerSummary | null {
-  const messageCount =
-    options?.bubbleCount ?? countGlobalComposerBubbles(db, composerId, budget, signal);
-  if (messageCount <= 0) {
-    return null;
-  }
+  const rowCount = options.bubbleCount;
+  const inline = rowCount === 0 ? inlineComposerConversation(composerData, signal) : undefined;
+  const messageCount = inline?.length ?? rowCount;
+  if (messageCount === 0) return null;
 
   const composerMetadata = composerMetadataTimestamps(composerData);
   const bubblePrefix = `bubbleId:${composerId}:`;
-  let directMessages: Message[] = [];
+  let directMessages: TimestampedMessageLike[] = [];
   let firstBubbleValue: string | null | undefined;
   if (!composerMetadata.createdAt || !composerMetadata.lastUpdatedAt) {
     // Preserve extrema over every direct timestamp, retaining only two messages.
     // Physical endpoints may have no timestamp or may not contain the extrema.
-    let earliest: Message | undefined;
-    let latest: Message | undefined;
-    forEachBoundedComposerBubbleValueByExactPrefix(
-      db,
-      bubblePrefix,
-      budget,
-      (row) => {
-        if (firstBubbleValue === undefined) firstBubbleValue = row.value;
-        const message = mapBubbleToMessage(row) as Message;
-        if (
-          !isValidTimestamp(message.timestamp) ||
-          !isDirectMessageTimestampSource(message.timestampSource)
-        )
-          return;
-        if (!earliest || message.timestamp < earliest.timestamp!) earliest = message;
-        if (!latest || message.timestamp > latest.timestamp!) latest = message;
-      },
-      signal
-    );
+    let earliest: TimestampedMessageLike | undefined;
+    let latest: TimestampedMessageLike | undefined;
+    const consider = (message: TimestampedMessageLike): void => {
+      if (
+        !isValidTimestamp(message.timestamp) ||
+        !isDirectMessageTimestampSource(message.timestampSource)
+      )
+        return;
+      if (!earliest || message.timestamp < earliest.timestamp!) earliest = message;
+      if (!latest || message.timestamp > latest.timestamp!) latest = message;
+    };
+    if (inline) {
+      for (const bubble of inline) {
+        throwIfReadAborted(signal);
+        consider({
+          timestamp: extractTimestamp(bubble),
+          timestampSource: extractTimestampSource(bubble),
+        });
+      }
+    } else {
+      forEachBoundedComposerBubbleValueByExactPrefix(
+        db,
+        bubblePrefix,
+        budget,
+        (row) => {
+          if (firstBubbleValue === undefined) firstBubbleValue = row.value;
+          consider(mapBubbleToMessage(row));
+        },
+        signal
+      );
+    }
     directMessages = earliest && latest ? [earliest, latest] : [];
   }
   const sessionTimestamps = resolveSessionTimestamps({
@@ -2104,7 +2111,9 @@ function buildGlobalComposerSummary(
   });
 
   let preview = '';
-  if (options?.includePreview !== false) {
+  if (inline && options.includePreview !== false) {
+    preview = extractBubbleText(inline[0]!).slice(0, 100);
+  } else if (options.includePreview !== false) {
     firstBubbleValue ??= readFirstBoundedComposerBubbleValueByExactPrefix(
       db,
       bubblePrefix,
@@ -2137,46 +2146,61 @@ function buildGlobalComposerSummary(
   };
 }
 
-function getGlobalComposerSummary(
+/**
+ * Keep row counts and summaries local to one catalog scan. An unscoped catalog
+ * already has the admitted Composer JSON. A scoped catalog can only fetch an
+ * exact selected ID, and must leave off-scope Store counterparts inside SQLite.
+ */
+function createGlobalComposerLookup(
   db: Database,
-  composerId: string,
-  bubbleCounts?: Map<string, number>,
-  budget = createComposerSqliteBudget(),
+  records: readonly GlobalComposerRecord[] | undefined,
+  budget: ReturnType<typeof createComposerSqliteBudget>,
   signal?: AbortSignal
-): GlobalComposerSummary | null {
-  let composerValue: string | undefined;
-  try {
-    composerValue = readBoundedComposerValueByKey(
-      db,
-      'cursorDiskKV',
-      `composerData:${composerId}`,
-      budget,
-      signal
-    );
-  } catch (error) {
-    throwOwningDatabaseReadFailure(error);
-  }
-  if (!composerValue) return null;
-  try {
-    const composerData = JSON.parse(composerValue) as unknown;
-    if (!isRecord(composerData)) {
-      return null;
-    }
+) {
+  const byId = records && new Map(records.map(({ id, data }) => [id, data]));
+  const counts = records ? loadGlobalBubbleCounts(db, budget, signal) : new Map<string, number>();
+  const summaries = new Map<string, GlobalComposerSummary | null>();
 
-    return buildGlobalComposerSummary(
-      db,
-      composerId,
-      composerData,
-      {
-        bubbleCount: bubbleCounts?.get(composerId),
-      },
-      budget,
-      signal
-    );
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return null;
+  function rowCount(id: string): number {
+    if (!byId && !counts.has(id)) {
+      counts.set(id, countGlobalComposerBubbles(db, id, budget, signal));
+    }
+    return counts.get(id) ?? 0;
   }
+
+  function summary(id: string): GlobalComposerSummary | null {
+    if (summaries.has(id)) return summaries.get(id)!;
+    let data = byId?.get(id);
+    if (!byId) {
+      try {
+        data = parseGlobalComposerData(
+          readBoundedComposerValueByKey(db, 'cursorDiskKV', `composerData:${id}`, budget, signal)
+        );
+      } catch (error) {
+        throwOwningDatabaseReadFailure(error);
+      }
+    }
+    const result = data
+      ? buildGlobalComposerSummary(db, id, data, { bubbleCount: rowCount(id) }, budget, signal)
+      : null;
+    summaries.set(id, result);
+    return result;
+  }
+
+  function hasPayload(id: string, allowPayload = true): boolean {
+    if (rowCount(id) > 0) return true;
+    return allowPayload ? summary(id) !== null : hasInlineComposerPayload(db, id, budget, signal);
+  }
+
+  // A known workspace/Store session may have separate bubbles but no composerData row.
+  function knownSessionSummary(id: string): GlobalComposerSummary | null {
+    return (
+      summary(id) ??
+      buildGlobalComposerSummary(db, id, {}, { bubbleCount: rowCount(id) }, budget, signal)
+    );
+  }
+
+  return { rowCount, summary, hasPayload, knownSessionSummary };
 }
 
 /**
@@ -2197,12 +2221,8 @@ function loadGlobalComposerRecords(
       'composerData:%',
       budget,
       (row) => {
-        try {
-          const data = JSON.parse(row.value) as unknown;
-          if (isRecord(data)) records.push({ id: row.key.replace('composerData:', ''), data });
-        } catch (error) {
-          if (!(error instanceof SyntaxError)) throw error;
-        }
+        const data = parseGlobalComposerData(row.value);
+        if (data) records.push({ id: row.key.replace('composerData:', ''), data });
       },
       signal
     );
@@ -2367,35 +2387,16 @@ function loadGlobalComposerMembershipIds(
 }
 
 function getGlobalComposerSummariesForWorkspace(
-  db: Database,
   workspace: Workspace,
   records: GlobalComposerRecord[],
-  bubbleCounts?: Map<string, number>,
-  budget = createComposerSqliteBudget(),
-  signal?: AbortSignal
+  catalog: ReturnType<typeof createGlobalComposerLookup>
 ): GlobalComposerSummary[] {
   const summaries: GlobalComposerSummary[] = [];
-
   for (const record of records) {
-    if (!composerBelongsToWorkspace(record.data, workspace)) {
-      continue;
-    }
-
-    const summary = buildGlobalComposerSummary(
-      db,
-      record.id,
-      record.data,
-      {
-        bubbleCount: bubbleCounts?.get(record.id),
-      },
-      budget,
-      signal
-    );
-    if (summary) {
-      summaries.push(summary);
-    }
+    if (!composerBelongsToWorkspace(record.data, workspace)) continue;
+    const summary = catalog.summary(record.id);
+    if (summary) summaries.push(summary);
   }
-
   return summaries;
 }
 
@@ -2974,50 +2975,34 @@ function loadExactGlobalComposerSession(
     (row) => rows.push({ key: row.key, value: row.value }),
     signal
   );
-  const composerData = readBoundedComposerValueByKey(
+  const composerValue = readBoundedComposerValueByKey(
     db,
     'cursorDiskKV',
     `composerData:${exactId}`,
     budget,
     signal
   );
+  const metadata = parseGlobalComposerData(composerValue);
   const projection = resolveBubbleMessages(
     rows,
-    composerMetadataTimestampsForSummary(composerData, {
-      createdAt: new Date(0),
-      createdAtSource: 'epoch-unknown',
-      lastUpdatedAt: new Date(0),
-      lastUpdatedAtSource: 'epoch-unknown',
-    })
+    metadata,
+    composerMetadataTimestamps(metadata ?? {}),
+    signal
   );
-  let metadata: Record<string, unknown> = {};
-  if (composerData) {
-    try {
-      const parsed = JSON.parse(composerData) as unknown;
-      if (isRecord(parsed)) metadata = parsed;
-    } catch {
-      // Malformed optional metadata does not change the exact conversation payload.
-    }
-  }
+  if (projection.messages.length === 0) return null;
   return {
     id: exactId,
     index: 0,
     title:
-      typeof metadata['name'] === 'string'
+      typeof metadata?.['name'] === 'string'
         ? metadata['name']
-        : typeof metadata['title'] === 'string'
+        : typeof metadata?.['title'] === 'string'
           ? metadata['title']
           : null,
-    createdAt: projection.createdAt,
-    createdAtSource: projection.createdAtSource,
-    lastUpdatedAt: projection.lastUpdatedAt,
-    lastUpdatedAtSource: projection.lastUpdatedAtSource,
+    ...projection,
     messageCount: projection.messages.length,
-    messages: projection.messages,
     workspaceId: 'global',
     workspacePath,
-    usage: parseComposerSessionUsage(composerData, projection.messages),
-    activeBranchBubbleIds: extractActiveBranchBubbleIds(composerData),
     source: 'global',
     resolvedSource: 'composer',
     sources: ['composer'],
@@ -4053,7 +4038,7 @@ export async function listSessions(
     db: Database,
     logicalId: string,
     records: readonly GlobalComposerRecord[],
-    bubbleCounts: ReadonlyMap<string, number>,
+    catalog: ReturnType<typeof createGlobalComposerLookup>,
     spellingsByLogicalId: ReadonlyMap<string, readonly string[]>,
     budget: ReturnType<typeof createComposerSqliteBudget>,
     physicalDatabasePath: string
@@ -4065,22 +4050,21 @@ export async function listSessions(
     // Session-level metadata, not a stray bubble prefix, owns the public source-native spelling.
     // This is the spelling v0.16 exposed and therefore the compatibility authority.
     const publicId = preferredRecord.id;
-    const payloadSpellings = observedSpellings.filter(
-      (exactId) => (bubbleCounts.get(exactId) ?? 0) > 0
-    );
+    const payloadSpellings = observedSpellings.filter((exactId) => catalog.hasPayload(exactId));
     const payloadId = selectGlobalComposerSpelling(payloadSpellings, [publicId]);
     if (!payloadId) return false;
-    const publicSummary = buildGlobalComposerSummary(
-      db,
-      payloadId,
-      preferredRecord.data,
-      {
-        bubbleCount: bubbleCounts.get(payloadId) ?? 0,
-        includePreview: false,
-      },
-      budget,
-      options.signal ?? context.signal
-    );
+    const bubbleCount = catalog.rowCount(payloadId);
+    const publicSummary =
+      bubbleCount === 0
+        ? catalog.summary(payloadId)
+        : buildGlobalComposerSummary(
+            db,
+            payloadId,
+            preferredRecord.data,
+            { bubbleCount, includePreview: false },
+            budget,
+            options.signal ?? context.signal
+          );
     if (!publicSummary) return false;
 
     const derivedPath = workspacePathFromComposer(preferredRecord.data);
@@ -4479,22 +4463,24 @@ export async function listSessions(
           .get();
 
         if (tableCheck) {
-          const openedGlobalDb = globalDb;
           const globalCatalogBudget = createComposerSqliteBudget(
             context.sourceReadLimits ?? SOURCE_READ_LIMITS_V1_DEFAULTS
           );
-          // Unfiltered discovery already needs the complete bubble catalog for
-          // catch-all recovery. Reuse that one bounded scan for Store UUID
-          // probes instead of issuing one LIKE count per Store session.
-          const globalBubbleCounts = activeWorkspacePath
-            ? new Map<string, number>()
-            : loadGlobalBubbleCounts(
+          const globalIdSpellings = loadGlobalComposerIdSpellings(
+            globalDb,
+            globalCatalogBudget,
+            options.signal ?? context.signal
+          );
+          const globalComposerRecords = activeWorkspacePath
+            ? []
+            : loadGlobalComposerRecords(
                 globalDb,
                 globalCatalogBudget,
                 options.signal ?? context.signal
               );
-          const globalIdSpellings = loadGlobalComposerIdSpellings(
+          const catalog = createGlobalComposerLookup(
             globalDb,
+            activeWorkspacePath ? undefined : globalComposerRecords,
             globalCatalogBudget,
             options.signal ?? context.signal
           );
@@ -4502,19 +4488,13 @@ export async function listSessions(
           const catalogProbeIds = new Set([...composerCandidatesById.keys(), ...selectedStoreIds]);
           for (const logicalId of catalogProbeIds) {
             const exactIds = globalIdSpellings.get(logicalId) ?? [];
-            const exactBubbleCounts = new Map<string, number>();
-            const exactWithPayload = exactIds.filter((exactId) => {
-              const bubbleCount = activeWorkspacePath
-                ? countGlobalComposerBubbles(
-                    openedGlobalDb,
-                    exactId,
-                    globalCatalogBudget,
-                    options.signal ?? context.signal
-                  )
-                : (globalBubbleCounts.get(exactId) ?? 0);
-              exactBubbleCounts.set(exactId, bubbleCount);
-              return bubbleCount > 0;
-            });
+            const globalPayloadIsPermitted =
+              composerCandidatesById.has(logicalId) ||
+              !activeWorkspacePath ||
+              context.includeCrossWorkspaceSources;
+            const exactWithPayload = exactIds.filter((exactId) =>
+              catalog.hasPayload(exactId, globalPayloadIsPermitted)
+            );
             const preferredExactId = selectGlobalComposerSpelling(exactWithPayload, [
               ...(composerCandidatesById.get(logicalId) ?? []).map(({ summary }) => summary.id),
               ...storeCatalogSessions
@@ -4522,36 +4502,14 @@ export async function listSessions(
                 .map(({ id }) => id),
             ]);
             if (preferredExactId) {
-              const bubbleCount = exactBubbleCounts.get(preferredExactId) ?? 0;
               globalPrimaryIds.add(logicalId);
               preferredGlobalIdsById.set(logicalId, preferredExactId);
-              const globalPayloadIsPermitted =
-                composerCandidatesById.has(logicalId) ||
-                !activeWorkspacePath ||
-                context.includeCrossWorkspaceSources;
               if (globalPayloadIsPermitted) {
                 const globalCandidates: ComposerGlobalCandidate[] = [];
                 const workspacePath =
                   composerCandidatesById.get(logicalId)?.[0]?.summary.workspacePath ?? '(global)';
                 if (exactIds.length === 1) {
-                  const globalSummary =
-                    getGlobalComposerSummary(
-                      globalDb,
-                      preferredExactId,
-                      activeWorkspacePath
-                        ? new Map([[preferredExactId, bubbleCount]])
-                        : globalBubbleCounts,
-                      globalCatalogBudget,
-                      options.signal ?? context.signal
-                    ) ??
-                    buildGlobalComposerSummary(
-                      globalDb,
-                      preferredExactId,
-                      {},
-                      { bubbleCount },
-                      globalCatalogBudget,
-                      options.signal ?? context.signal
-                    );
+                  const globalSummary = catalog.knownSessionSummary(preferredExactId);
                   if (globalSummary) {
                     globalCandidates.push(
                       projectGlobalComposerCandidate(preferredExactId, globalSummary, workspacePath)
@@ -4584,22 +4542,7 @@ export async function listSessions(
                   globalComposerWorkspacePaths.set(logicalId, projectedWorkspacePath);
                 }
                 if (!activeWorkspacePath || context.includeCrossWorkspaceSources) {
-                  const globalSummary =
-                    getGlobalComposerSummary(
-                      globalDb,
-                      preferredExactId,
-                      new Map([[preferredExactId, bubbleCount]]),
-                      globalCatalogBudget,
-                      options.signal ?? context.signal
-                    ) ??
-                    buildGlobalComposerSummary(
-                      globalDb,
-                      preferredExactId,
-                      {},
-                      { bubbleCount },
-                      globalCatalogBudget,
-                      options.signal ?? context.signal
-                    );
+                  const globalSummary = catalog.knownSessionSummary(preferredExactId);
                   if (globalSummary) {
                     scopedStoreComposerIds.add(logicalId);
                     const globalWorkspacePath =
@@ -4628,13 +4571,6 @@ export async function listSessions(
               }
             }
           }
-          const globalComposerRecords = activeWorkspacePath
-            ? []
-            : loadGlobalComposerRecords(
-                globalDb,
-                globalCatalogBudget,
-                options.signal ?? context.signal
-              );
           if (activeWorkspacePath) {
             for (const candidate of globalFallbackCandidates) {
               candidate.composerIds.push(
@@ -4647,7 +4583,6 @@ export async function listSessions(
               );
             }
           }
-          const summaryCache = new Map<string, GlobalComposerSummary | null>();
           // Dedup recovered sessions across candidates even under `--workspace`
           // (where the shared `seenIds` is intentionally null), so a single global
           // composer matching multiple workspace dirs is listed at most once.
@@ -4663,32 +4598,7 @@ export async function listSessions(
               ]);
               if (!composerId) continue;
 
-              if (!summaryCache.has(logicalId)) {
-                summaryCache.set(
-                  logicalId,
-                  getGlobalComposerSummary(
-                    globalDb,
-                    composerId,
-                    activeWorkspacePath
-                      ? new Map([
-                          [
-                            composerId,
-                            countGlobalComposerBubbles(
-                              globalDb,
-                              composerId,
-                              globalCatalogBudget,
-                              options.signal ?? context.signal
-                            ),
-                          ],
-                        ])
-                      : globalBubbleCounts,
-                    globalCatalogBudget,
-                    options.signal ?? context.signal
-                  )
-                );
-              }
-
-              const summary = summaryCache.get(logicalId);
+              const summary = catalog.summary(composerId);
               if (!summary) {
                 continue;
               }
@@ -4749,12 +4659,9 @@ export async function listSessions(
 
             if (candidate.includeWorkspaceLinked && !activeWorkspacePath) {
               for (const summary of getGlobalComposerSummariesForWorkspace(
-                globalDb,
                 candidate.workspace,
                 globalComposerRecords,
-                globalBubbleCounts,
-                globalCatalogBudget,
-                options.signal ?? context.signal
+                catalog
               )) {
                 const logicalId = logicalSessionIdKey(summary.id);
                 if (candidate.existingIds.has(logicalId)) continue;
@@ -4800,7 +4707,7 @@ export async function listSessions(
                   globalDb,
                   logicalId,
                   records,
-                  globalBubbleCounts,
+                  catalog,
                   globalIdSpellings,
                   globalCatalogBudget,
                   globalDbPath
@@ -4849,8 +4756,9 @@ export async function listSessions(
           backupCatalogBudget,
           options.signal ?? context.signal
         );
-        const globalBubbleCounts = loadGlobalBubbleCounts(
+        const catalog = createGlobalComposerLookup(
           backupGlobalDb,
+          globalComposerRecords,
           backupCatalogBudget,
           options.signal ?? context.signal
         );
@@ -4862,37 +4770,19 @@ export async function listSessions(
         for (const logicalId of composerCandidatesById.keys()) {
           const candidates = composerCandidatesById.get(logicalId)!;
           const exactIds = globalIdSpellings.get(logicalId) ?? [];
-          const exactWithPayload = exactIds.filter(
-            (exactId) => (globalBubbleCounts.get(exactId) ?? 0) > 0
-          );
+          const exactWithPayload = exactIds.filter((exactId) => catalog.hasPayload(exactId));
           const composerId = selectGlobalComposerSpelling(
             exactWithPayload,
             candidates.map(({ summary }) => summary.id)
           );
           if (!composerId) continue;
-          const bubbleCount = globalBubbleCounts.get(composerId) ?? 0;
           globalPrimaryIds.add(logicalId);
           preferredGlobalIdsById.set(logicalId, composerId);
           {
             const globalCandidates: ComposerGlobalCandidate[] = [];
             const workspacePath = candidates[0]?.summary.workspacePath ?? '(global)';
             if (exactIds.length === 1) {
-              const globalSummary =
-                getGlobalComposerSummary(
-                  backupGlobalDb,
-                  composerId,
-                  globalBubbleCounts,
-                  backupCatalogBudget,
-                  options.signal ?? context.signal
-                ) ??
-                buildGlobalComposerSummary(
-                  backupGlobalDb,
-                  composerId,
-                  {},
-                  { bubbleCount },
-                  backupCatalogBudget,
-                  options.signal ?? context.signal
-                );
+              const globalSummary = catalog.knownSessionSummary(composerId);
               if (globalSummary) {
                 globalCandidates.push(
                   projectGlobalComposerCandidate(composerId, globalSummary, workspacePath)
@@ -4915,13 +4805,7 @@ export async function listSessions(
             }
           }
           if (!candidates.every(({ membershipOnly }) => membershipOnly)) continue;
-          const globalSummary = getGlobalComposerSummary(
-            backupGlobalDb,
-            composerId,
-            new Map([[composerId, bubbleCount]]),
-            backupCatalogBudget,
-            options.signal ?? context.signal
-          );
+          const globalSummary = catalog.summary(composerId);
           if (!globalSummary) continue;
           // The manifest pointer supplies workspace attribution while the unscoped global carrier
           // supplies the complete title/timestamps/preview. Reuse one membership row as the
@@ -4954,7 +4838,7 @@ export async function listSessions(
               backupGlobalDb,
               logicalId,
               records,
-              globalBubbleCounts,
+              catalog,
               globalIdSpellings,
               backupCatalogBudget,
               'globalStorage/state.vscdb'
@@ -5645,6 +5529,39 @@ async function resolveFinalSession(
   } else {
     // Composer stack: global storage (full bubbles) with workspace fallback.
     resolved = await loadComposerSession(summary, index, customDataPath, backupPath, context);
+    // The global payload can disappear after discovery. Never let the cached
+    // summary promote a workspace title to a replacement-safe conversation.
+    if (resolved?.source === 'workspace-fallback' && summary.resolution?.state === 'complete') {
+      const workspace = privateReadState(context).boundComposerWorkspaceBySession.get(
+        logicalSessionIdKey(summary.id)
+      );
+      const path = workspace
+        ? normalizeWorkspacePath(workspace.path)
+        : summary.canonicalWorkspacePath;
+      summary = {
+        ...summary,
+        resolution: {
+          ...summary.resolution,
+          state: 'partial',
+          failedSourceRoles: ['composer'],
+          reasonCodes: ['source-unavailable'],
+        },
+        sourceInstances: summary.sourceInstances?.map((instance) => {
+          if (instance.representation === 'composer-global' && instance.state === 'contributed') {
+            return { ...instance, state: 'failed' };
+          }
+          if (
+            instance.representation === 'composer-workspace' &&
+            instance.state === 'superseded' &&
+            path &&
+            instance.workspacePaths.includes(path)
+          ) {
+            return { ...instance, state: 'contributed' };
+          }
+          return instance;
+        }),
+      };
+    }
   }
   if (!resolved) return null;
   return projectSessionAddressing(resolved, summary);
@@ -5881,7 +5798,7 @@ async function loadComposerSession(
 
     if (globalDb) {
       const bubbleRows: BubbleRow[] = [];
-      let composerDataRow: { value: string } | undefined;
+      let composerValue: string | undefined;
       let globalQueryFailure: unknown;
       let globalCloseFailure: unknown;
 
@@ -5904,24 +5821,18 @@ async function loadComposerSession(
           );
 
           try {
-            const composerDataValue = readBoundedComposerValueByKey(
+            composerValue = readBoundedComposerValueByKey(
               globalDb,
               'cursorDiskKV',
               `composerData:${globalPhysicalId}`,
               composerSessionBudget,
               context?.signal
             );
-            composerDataRow = composerDataValue ? { value: composerDataValue } : undefined;
           } catch (error) {
             // A genuinely absent row is represented by `undefined`; adapter,
             // observer, and SQLite failures are not optional metadata.
             if (shouldPropagateReadFailure(error)) throw error;
             throwOwningDatabaseReadFailure(error);
-          }
-
-          if (bubbleRows.length === 0) {
-            globalLoadFailed = true;
-            debugLogStorage(`No bubbles for composer ${summary.id}`);
           }
         }
       } catch (error) {
@@ -5947,29 +5858,22 @@ async function loadComposerSession(
       if (globalCloseFailure !== undefined) throw globalCloseFailure;
       if (globalQueryFailure !== undefined) throw globalQueryFailure;
 
-      if (bubbleRows.length > 0) {
-        const projection = resolveBubbleMessages(
-          bubbleRows,
-          composerMetadataTimestampsForSummary(composerDataRow?.value, summary)
-        );
-        const resolvedMessages = projection.messages;
-        const sessionUsage = parseComposerSessionUsage(composerDataRow?.value, resolvedMessages);
-        const activeBranchBubbleIds = extractActiveBranchBubbleIds(composerDataRow?.value);
-
+      const data = parseGlobalComposerData(composerValue);
+      const projection = resolveBubbleMessages(
+        bubbleRows,
+        data,
+        composerMetadataTimestampsForSummary(data, summary),
+        context?.signal
+      );
+      if (projection.messages.length > 0) {
         return {
           id: summary.id,
           index,
           title: summary.title,
-          createdAt: projection.createdAt,
-          createdAtSource: projection.createdAtSource,
-          lastUpdatedAt: projection.lastUpdatedAt,
-          lastUpdatedAtSource: projection.lastUpdatedAtSource,
-          messageCount: resolvedMessages.length,
-          messages: resolvedMessages,
+          ...projection,
+          messageCount: projection.messages.length,
           workspaceId: summary.workspaceId,
           workspacePath: summary.workspacePath,
-          usage: sessionUsage,
-          activeBranchBubbleIds,
           source: 'global',
           resolvedSource: 'composer',
           sources: ['composer'],
@@ -5985,6 +5889,8 @@ async function loadComposerSession(
           messageIdentityVersion: 1,
         };
       }
+      globalLoadFailed = true;
+      debugLogStorage(`No bubbles for composer ${summary.id}`);
     }
   } catch (error) {
     if (backupPath || error === globalLifecycleError || shouldPropagateReadFailure(error)) {
@@ -6358,38 +6264,27 @@ export async function getGlobalSession(
       (row) => bubbleRows.push({ key: row.key, value: row.value })
     );
 
-    if (bubbleRows.length === 0) {
-      debugLogStorage(`No bubbles for composer ${summary.id}`);
-      return null;
-    }
-
     const composerValue = readBoundedComposerValueByKey(
       db,
       'cursorDiskKV',
       `composerData:${summary.id}`,
       sessionBudget
     );
+    const data = parseGlobalComposerData(composerValue);
     const projection = resolveBubbleMessages(
       bubbleRows,
-      composerMetadataTimestampsForSummary(composerValue, summary)
+      data,
+      composerMetadataTimestampsForSummary(data, summary)
     );
-    const resolvedMessages = projection.messages;
-    const sessionUsage = parseComposerSessionUsage(composerValue, resolvedMessages);
-    const activeBranchBubbleIds = extractActiveBranchBubbleIds(composerValue);
+    if (projection.messages.length === 0) return null;
 
     return {
       id: summary.id,
       index,
       title: summary.title,
-      createdAt: projection.createdAt,
-      createdAtSource: projection.createdAtSource,
-      lastUpdatedAt: projection.lastUpdatedAt,
-      lastUpdatedAtSource: projection.lastUpdatedAtSource,
-      messageCount: resolvedMessages.length,
-      messages: resolvedMessages,
+      ...projection,
+      messageCount: projection.messages.length,
       workspaceId: 'global',
-      usage: sessionUsage,
-      activeBranchBubbleIds,
       source: 'global',
     };
   } catch (error) {
