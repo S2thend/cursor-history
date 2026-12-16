@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-16
+
 ### Fixed
 
 - Read legacy Composer conversations stored inline in `composerData.conversation` when separate
