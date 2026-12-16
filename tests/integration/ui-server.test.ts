@@ -6,6 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { request } from 'node:http';
+import packageJson from '../../package.json';
 import { startUiServer, type UiServerHandle } from '../../src/ui/server.js';
 import {
   createSessionIntegrityFixtureRoot,
@@ -113,10 +114,11 @@ describe('UI server', () => {
 
     const response = await httpGet(server.port, '/api/status');
     expect(response.status).toBe(200);
-    const body = json<{ ok: boolean; host: string; port: number }>(response);
+    const body = json<{ ok: boolean; host: string; port: number; version: string }>(response);
     expect(body.ok).toBe(true);
     expect(body.host).toBe('127.0.0.1');
     expect(body.port).toBe(server.port);
+    expect(body.version).toBe(packageJson.version);
   });
 
   it('serves the bundled front-end without any runtime dependency', async () => {

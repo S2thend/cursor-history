@@ -41,7 +41,7 @@ import type {
 import { registry } from './database/registry.js';
 import { backupDatabase, openDatabase } from './database/index.js';
 import { createPrivateTempWorkspace, type PrivateTempWorkspace } from './private-temp.js';
-import { PACKAGE_VERSION } from './package-version.generated.js';
+import { PACKAGE_VERSION } from './package-version.cjs';
 import {
   BoundedZipArchive,
   ZipArchiveFormatError,

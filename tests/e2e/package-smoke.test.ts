@@ -271,6 +271,13 @@ describe('packed-package contract smoke', () => {
     );
     expect(built.status, `${built.stdout}${built.stderr}`).toBe(0);
 
+    // A release version change must not require rebuilding or regenerating a source constant.
+    const packagePath = join(packageSource, 'package.json');
+    const packageMetadata = JSON.parse(readFileSync(packagePath, 'utf8'));
+    const releaseVersion = '0.0.0-version-regression';
+    packageMetadata.version = releaseVersion;
+    writeFileSync(packagePath, `${JSON.stringify(packageMetadata, null, 2)}\n`);
+
     const packed = run(
       process.platform === 'win32' ? 'npm.cmd' : 'npm',
       ['pack', '--pack-destination', candidateDirectory],
@@ -295,6 +302,7 @@ describe('packed-package contract smoke', () => {
     const smokeReport = JSON.parse(smoked.stdout);
     expect(smokeReport).toMatchObject({
       candidate: tarball,
+      version: releaseVersion,
       runtimeOnly: false,
       manifestCompatibility: true,
       producerOnlyProjectionWrites: 0,

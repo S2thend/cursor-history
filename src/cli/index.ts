@@ -5,17 +5,12 @@
  */
 
 import { Command, CommanderError } from 'commander';
-import { readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { CliError, handleError, ExitCode } from './errors.js';
 import { parseSourceLimitOption, validateCliSourceLimitArguments } from './source-limit-option.js';
-
-// Read version from package.json
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const packageJson = JSON.parse(readFileSync(join(__dirname, '../../package.json'), 'utf-8')) as {
-  version: string;
-};
+import { PACKAGE_VERSION } from '../core/package-version.cjs';
 
 /** Closed command inventory used by fatal/source-limit coverage gates. */
 export const CLI_COMMAND_REGISTRY = Object.freeze({
@@ -127,7 +122,7 @@ export const program = new Command();
 program
   .name('cursor-history')
   .description('View and search Cursor IDE chat history')
-  .version(packageJson.version, '-v, --version', 'Show version number')
+  .version(PACKAGE_VERSION, '-v, --version', 'Show version number')
   .option('--json', 'Write successful structured results to stdout and fatal JSON to stderr')
   .option('--data-path <path>', 'Read one custom Cursor workspaceStorage data source')
   .option(

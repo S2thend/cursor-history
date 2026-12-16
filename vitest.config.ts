@@ -1,6 +1,8 @@
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+  // Transform the shared .cts version reader as well as ordinary TypeScript sources.
+  esbuild: { include: /\.[cm]?tsx?$/ },
   test: {
     include: ['tests/**/*.test.ts'],
     environment: 'node',

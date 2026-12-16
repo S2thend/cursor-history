@@ -17,7 +17,6 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import {
@@ -30,6 +29,7 @@ import {
   type SessionReadContext,
 } from '../core/storage.js';
 import { exportToJson, exportToMarkdown } from '../core/parser.js';
+import { PACKAGE_VERSION } from '../core/package-version.cjs';
 import type {
   LogicalSessionSummary,
   SearchResult,
@@ -274,7 +274,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
       case 'status': {
         sendJson(response, 200, {
           ok: true,
-          version: serverVersion(),
+          version: PACKAGE_VERSION,
           host,
           port: boundPort(),
           dataPath: options.dataPath ?? null,
@@ -441,16 +441,6 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
       return closing;
     },
   };
-}
-
-/** Machine-readable package version, read from the installed package root. */
-function serverVersion(): string {
-  try {
-    const packagePath = fileURLToPath(new URL('../../package.json', import.meta.url));
-    return (JSON.parse(readFileSync(packagePath, 'utf8')) as { version?: string }).version ?? 'dev';
-  } catch {
-    return 'dev';
-  }
 }
 
 /** Parse a bounded integer query parameter, falling back to a default. */

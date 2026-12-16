@@ -694,6 +694,16 @@ try {
   ) {
     fail('backup result violated the packed-package manifest version contract');
   }
+  const cjsBackup = await cjs.createBackup({
+    sourcePath: composerWorkspaceRoot,
+    outputPath: join(workspace, 'producer-version-cjs.zip'),
+  });
+  if (
+    cjsBackup.manifest.producer !== installedPackage.version ||
+    cjsBackup.manifest.cursorHistoryVersion !== installedPackage.version
+  ) {
+    fail('CommonJS backup did not read the installed package version');
+  }
   if (expectedBackupDriver && esm.getActiveDriver() !== expectedBackupDriver) {
     fail(
       `automatic backup selected ${String(esm.getActiveDriver())}; expected ${expectedBackupDriver}`

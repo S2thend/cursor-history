@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Backups, the CLI, and the local web UI now share the installed package version read from
+  `package.json`. Releases no longer require a version-generation script or a generated source file.
+
 ## [0.19.0] - 2026-10-26
 
 ### Added
