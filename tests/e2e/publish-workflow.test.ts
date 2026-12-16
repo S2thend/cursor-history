@@ -410,8 +410,8 @@ describe('npm publication workflow', () => {
     expect(source.match(/\bnpm pack\b/g)).toHaveLength(1);
     expect(source).toContain('sha256sum');
     expect(source).toContain('candidate-metadata.json');
-    expect(source).toContain('actions/upload-artifact@v4');
-    expect(source).toContain('actions/download-artifact@v4');
+    expect(source).toContain('actions/upload-artifact@v7');
+    expect(source).toContain('actions/download-artifact@v8');
     expect(source).toContain('Clean-install and smoke exact package');
     expect(source).toContain('scripts/smoke-packed-package.mjs');
     expect(source).toContain('environment: npm-release-verification');
