@@ -19,10 +19,10 @@ jobs:
 
     steps:
       - name: Checkout exact tag revision
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup supported development toolchain
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           # Vite 7 requires Node 20.19+; use the packaging runtime for all
           # source-level tools while preserving Node 20.0 product support via
@@ -52,7 +52,7 @@ jobs:
         run: npm run build
 
       - name: Setup Python for training export verification
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.13'
           cache: pip
@@ -83,10 +83,10 @@ jobs:
 
     steps:
       - name: Checkout exact tag revision
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup packaging runtime
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24.x'
           cache: npm
@@ -118,7 +118,7 @@ jobs:
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
 
       - name: Preserve checksum-addressed candidate
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: npm-candidate-${{ steps.identity.outputs.sha256 }}
           path: release-candidate/
@@ -160,10 +160,10 @@ jobs:
 
     steps:
       - name: Checkout exact tag revision
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup product runtime
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -171,7 +171,7 @@ jobs:
         run: node -v && npm -v
 
       - name: Download checksum-addressed candidate
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: npm-candidate-${{ needs.package-candidate.outputs.sha256 }}
           path: release-candidate
@@ -204,10 +204,10 @@ jobs:
 
     steps:
       - name: Checkout verification scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup smoke-test runtime
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24.x'
 
@@ -215,7 +215,7 @@ jobs:
         run: npm ci
 
       - name: Download preserved candidate
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: npm-candidate-${{ needs.package-candidate.outputs.sha256 }}
           path: release-candidate
@@ -247,13 +247,13 @@ jobs:
 
     steps:
       - name: Setup npm trusted publishing
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24.x'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Download the approved candidate
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: npm-candidate-${{ needs.package-candidate.outputs.sha256 }}
           path: release-candidate
