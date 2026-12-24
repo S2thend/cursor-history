@@ -6,11 +6,12 @@
  * ranges, and entry bodies are streamed through size, ratio, and CRC verification.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { open, unlink, type FileHandle } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { Readable, Transform, Writable, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { createInflateRaw } from 'node:zlib';
+import { createDeflateRaw, createInflateRaw, deflateRawSync } from 'node:zlib';
 
 import { SourceLimitExceededError } from './errors.js';
 import {
@@ -1163,10 +1164,13 @@ export class BoundedZipArchive {
 interface PlannedZipEntry {
   readonly name: string;
   readonly nameBytes: Buffer;
+  readonly compressionMethod: 0 | 8;
   readonly size: number;
+  readonly compressedSize: number;
   readonly crc32: number;
   readonly checksum?: string;
   readonly sourcePath?: string;
+  readonly compressedPath?: string;
   readonly data?: Buffer;
   readonly localOffset: bigint;
   readonly localExtra: Buffer;
@@ -1254,16 +1258,103 @@ export async function prepareZipFileInputs(
   return Object.freeze(prepared);
 }
 
-function planWriteEntries(
-  inputs: readonly BoundedZipWriteInput[],
+function shouldUseDeflate(
+  uncompressedSize: bigint,
+  compressedSize: bigint,
   limits: Readonly<SourceReadLimitsV1>
-): {
+): boolean {
+  if (uncompressedSize === 0n || compressedSize === 0n || compressedSize >= uncompressedSize) {
+    return false;
+  }
+  // Never emit a DEFLATE entry whose ratio would trip our own reader's zipCompressionRatio check.
+  return uncompressedSize <= compressedSize * BigInt(limits.zipCompressionRatio);
+}
+
+async function compressFileToTemp(
+  sourcePath: string,
+  destinationDir: string,
+  expectedSize: number,
+  expectedCrc32: number,
+  expectedChecksum: string,
+  signal?: AbortSignal
+): Promise<{ path: string; compressedSize: number }> {
+  const source = await open(sourcePath, 'r');
+  const tempPath = join(destinationDir, `.cursor-history-zip-${randomUUID()}.tmp`);
+  let tempHandle: FileHandle | undefined;
+  try {
+    const metadata = await source.stat({ bigint: true });
+    if (!metadata.isFile() || metadata.size !== BigInt(expectedSize)) {
+      throw formatError('Prepared ZIP input changed before archive creation.');
+    }
+    tempHandle = await open(tempPath, 'wx', 0o600);
+    await tempHandle.chmod(0o600);
+    let crc = 0xffffffff;
+    const hash = createHash('sha256');
+    let observed = 0;
+    let compressedSize = 0;
+    const verifier = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        observed += chunk.length;
+        if (observed > expectedSize) {
+          callback(formatError('Prepared ZIP input grew during archive creation.'));
+          return;
+        }
+        crc = updateCrc32(crc, chunk);
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+    const counter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        compressedSize += chunk.length;
+        callback(null, chunk);
+      },
+    });
+    await pipeline(
+      readHandleRange(source, 0, expectedSize, signal),
+      verifier,
+      createDeflateRaw(),
+      counter,
+      writeToHandle(tempHandle),
+      { signal }
+    );
+    const after = await source.stat({ bigint: true });
+    if (
+      observed !== expectedSize ||
+      after.size !== BigInt(expectedSize) ||
+      finishCrc32(crc) !== expectedCrc32 ||
+      `sha256:${hash.digest('hex')}` !== expectedChecksum
+    ) {
+      throw formatError('Prepared ZIP input changed during archive creation.');
+    }
+    await tempHandle.sync();
+    await tempHandle.close();
+    tempHandle = undefined;
+    return { path: tempPath, compressedSize };
+  } catch (error) {
+    if (tempHandle) {
+      await tempHandle.close().catch(() => {});
+    }
+    await unlink(tempPath).catch(() => {});
+    throw error;
+  } finally {
+    await source.close();
+  }
+}
+
+async function planWriteEntries(
+  inputs: readonly BoundedZipWriteInput[],
+  destinationDir: string,
+  limits: Readonly<SourceReadLimitsV1>,
+  tempPaths: string[],
+  signal?: AbortSignal
+): Promise<{
   readonly entries: PlannedZipEntry[];
   readonly centralOffset: bigint;
   readonly centralSize: bigint;
   readonly archiveSize: number;
   readonly zip64: boolean;
-} {
+}> {
   enforceIntegerLimit('zip-entry-count', BigInt(inputs.length), limits);
   const portableNames = new Set<string>();
   const partial: Array<
@@ -1272,6 +1363,7 @@ function planWriteEntries(
   let aggregateBytes = 0n;
 
   for (const input of inputs) {
+    throwIfAborted(signal);
     const normalized = validateWriteName(input.name, portableNames);
     if ('sourcePath' in input) {
       if (!Number.isSafeInteger(input.size) || input.size < 0) {
@@ -1286,24 +1378,59 @@ function planWriteEntries(
       enforceIntegerLimit('zip-entry-bytes', BigInt(input.size), limits);
       aggregateBytes += BigInt(input.size);
       enforceIntegerLimit('zip-aggregate-bytes', aggregateBytes, limits);
-      enforceRatioLimit(BigInt(input.size), BigInt(input.size), limits);
+      let compressionMethod: 0 | 8 = STORE_METHOD;
+      let compressedSize = input.size;
+      let compressedPath: string | undefined;
+      if (input.size > 0) {
+        const compressed = await compressFileToTemp(
+          input.sourcePath,
+          destinationDir,
+          input.size,
+          input.crc32,
+          input.checksum,
+          signal
+        );
+        if (shouldUseDeflate(BigInt(input.size), BigInt(compressed.compressedSize), limits)) {
+          compressionMethod = DEFLATE_METHOD;
+          compressedSize = compressed.compressedSize;
+          compressedPath = compressed.path;
+          tempPaths.push(compressed.path);
+        } else {
+          await unlink(compressed.path).catch(() => {});
+        }
+      }
+      enforceRatioLimit(BigInt(input.size), BigInt(compressedSize), limits);
       partial.push({
         ...normalized,
+        compressionMethod,
         size: input.size,
+        compressedSize,
         crc32: input.crc32,
         checksum: input.checksum,
         sourcePath: input.sourcePath,
+        ...(compressedPath ? { compressedPath } : {}),
       });
     } else {
-      const data = Buffer.from(input.data.buffer, input.data.byteOffset, input.data.byteLength);
-      enforceIntegerLimit('zip-entry-bytes', BigInt(data.length), limits);
-      aggregateBytes += BigInt(data.length);
+      const raw = Buffer.from(input.data.buffer, input.data.byteOffset, input.data.byteLength);
+      enforceIntegerLimit('zip-entry-bytes', BigInt(raw.length), limits);
+      aggregateBytes += BigInt(raw.length);
       enforceIntegerLimit('zip-aggregate-bytes', aggregateBytes, limits);
-      enforceRatioLimit(BigInt(data.length), BigInt(data.length), limits);
+      let compressionMethod: 0 | 8 = STORE_METHOD;
+      let data = raw;
+      if (raw.length > 0) {
+        const deflated = deflateRawSync(raw);
+        if (shouldUseDeflate(BigInt(raw.length), BigInt(deflated.length), limits)) {
+          compressionMethod = DEFLATE_METHOD;
+          data = deflated;
+        }
+      }
+      enforceRatioLimit(BigInt(raw.length), BigInt(data.length), limits);
       partial.push({
         ...normalized,
-        size: data.length,
-        crc32: finishCrc32(updateCrc32(0xffffffff, data)),
+        compressionMethod,
+        size: raw.length,
+        compressedSize: data.length,
+        crc32: finishCrc32(updateCrc32(0xffffffff, raw)),
         data,
       });
     }
@@ -1311,18 +1438,21 @@ function planWriteEntries(
 
   let cursor = 0n;
   const entries: PlannedZipEntry[] = partial.map((entry) => {
-    const size = BigInt(entry.size);
-    const sizeZip64 = size >= 0xffffffffn;
+    const uncompressedSize = BigInt(entry.size);
+    const compressedSize = BigInt(entry.compressedSize);
+    const sizeZip64 = uncompressedSize >= 0xffffffffn || compressedSize >= 0xffffffffn;
     const localOffset = cursor;
     const offsetZip64 = localOffset >= 0xffffffffn;
-    const localExtra = sizeZip64 ? encodeZip64Extra([size, size]) : Buffer.alloc(0);
+    const localExtra = sizeZip64
+      ? encodeZip64Extra([uncompressedSize, compressedSize])
+      : Buffer.alloc(0);
     const centralValues: bigint[] = [];
-    if (sizeZip64) centralValues.push(size, size);
+    if (sizeZip64) centralValues.push(uncompressedSize, compressedSize);
     if (offsetZip64) centralValues.push(localOffset);
     const centralExtra =
       centralValues.length > 0 ? encodeZip64Extra(centralValues) : Buffer.alloc(0);
     const zip64 = sizeZip64 || offsetZip64;
-    cursor += 30n + BigInt(entry.nameBytes.length + localExtra.length) + size;
+    cursor += 30n + BigInt(entry.nameBytes.length + localExtra.length) + compressedSize;
     return {
       ...entry,
       localOffset,
@@ -1358,9 +1488,9 @@ function localHeader(entry: PlannedZipEntry): Buffer {
   header.writeUInt32LE(LOCAL_FILE_SIGNATURE, 0);
   header.writeUInt16LE(entry.zip64 ? 45 : 20, 4);
   header.writeUInt16LE(UTF8_FLAG, 6);
-  header.writeUInt16LE(STORE_METHOD, 8);
+  header.writeUInt16LE(entry.compressionMethod, 8);
   header.writeUInt32LE(entry.crc32, 14);
-  header.writeUInt32LE(entry.size >= 0xffffffff ? 0xffffffff : entry.size, 18);
+  header.writeUInt32LE(entry.compressedSize >= 0xffffffff ? 0xffffffff : entry.compressedSize, 18);
   header.writeUInt32LE(entry.size >= 0xffffffff ? 0xffffffff : entry.size, 22);
   header.writeUInt16LE(entry.nameBytes.length, 26);
   header.writeUInt16LE(entry.localExtra.length, 28);
@@ -1373,9 +1503,9 @@ function centralHeader(entry: PlannedZipEntry): Buffer {
   header.writeUInt16LE(entry.zip64 ? 45 : 20, 4);
   header.writeUInt16LE(entry.zip64 ? 45 : 20, 6);
   header.writeUInt16LE(UTF8_FLAG, 8);
-  header.writeUInt16LE(STORE_METHOD, 10);
+  header.writeUInt16LE(entry.compressionMethod, 10);
   header.writeUInt32LE(entry.crc32, 16);
-  header.writeUInt32LE(entry.size >= 0xffffffff ? 0xffffffff : entry.size, 20);
+  header.writeUInt32LE(entry.compressedSize >= 0xffffffff ? 0xffffffff : entry.compressedSize, 20);
   header.writeUInt32LE(entry.size >= 0xffffffff ? 0xffffffff : entry.size, 24);
   header.writeUInt16LE(entry.nameBytes.length, 28);
   header.writeUInt16LE(entry.centralExtra.length, 30);
@@ -1401,7 +1531,7 @@ async function writeAllAt(handle: FileHandle, value: Buffer, position: number): 
   return position + value.length;
 }
 
-/** Create one complete owner-private STORE archive through bounded file streams. */
+/** Create one complete owner-private DEFLATE/STORE archive through bounded file streams. */
 export async function writeBoundedZipArchive(
   destinationPath: string,
   inputs: readonly BoundedZipWriteInput[],
@@ -1409,9 +1539,17 @@ export async function writeBoundedZipArchive(
 ): Promise<BoundedZipWriteResult> {
   const limits = resolveSourceReadLimits(options.sourceReadLimits);
   throwIfAborted(options.signal);
-  const plan = planWriteEntries(inputs, limits);
-  const destination = await open(destinationPath, 'wx', 0o600);
+  const tempPaths: string[] = [];
+  let destination: FileHandle | undefined;
   try {
+    const plan = await planWriteEntries(
+      inputs,
+      dirname(destinationPath),
+      limits,
+      tempPaths,
+      options.signal
+    );
+    destination = await open(destinationPath, 'wx', 0o600);
     await destination.chmod(0o600);
     let position = 0;
     const write = async (value: Buffer): Promise<void> => {
@@ -1419,7 +1557,7 @@ export async function writeBoundedZipArchive(
       const next = position + value.length;
       if (next > plan.archiveSize) throw formatError('Generated ZIP exceeded its planned size.');
       enforceIntegerLimit('zip-compressed-bytes', BigInt(next), limits);
-      position = await writeAllAt(destination, value, position);
+      position = await writeAllAt(destination!, value, position);
     };
 
     for (const entry of plan.entries) {
@@ -1428,6 +1566,35 @@ export async function writeBoundedZipArchive(
       await write(entry.localExtra);
       if (entry.data) {
         await write(entry.data);
+        continue;
+      }
+      if (entry.compressedPath) {
+        const compressed = await open(entry.compressedPath, 'r');
+        try {
+          const metadata = await compressed.stat({ bigint: true });
+          if (!metadata.isFile() || metadata.size !== BigInt(entry.compressedSize)) {
+            throw formatError('Prepared compressed ZIP entry changed before archive creation.');
+          }
+          let observed = 0;
+          for await (const rawChunk of readHandleRange(
+            compressed,
+            0,
+            entry.compressedSize,
+            options.signal
+          )) {
+            const chunk = Buffer.from(rawChunk as Uint8Array);
+            observed += chunk.length;
+            if (observed > entry.compressedSize) {
+              throw formatError('Prepared compressed ZIP entry grew during archive creation.');
+            }
+            await write(chunk);
+          }
+          if (observed !== entry.compressedSize) {
+            throw formatError('Prepared compressed ZIP entry changed during archive creation.');
+          }
+        } finally {
+          await compressed.close();
+        }
         continue;
       }
       if (!entry.sourcePath || !entry.checksum)
@@ -1506,19 +1673,24 @@ export async function writeBoundedZipArchive(
     await destination.truncate(position);
     await destination.sync();
     await destination.close();
+    destination = undefined;
     return { archiveSize: position, entryCount: plan.entries.length };
   } catch (error) {
-    try {
-      await destination.close();
-    } catch {
-      // The primary operation error remains authoritative; the path is unlinked below.
-    }
-    try {
-      await unlink(destinationPath);
-    } catch {
-      // Backup orchestration tracks and retries cleanup for its private sibling staging path.
+    if (destination) {
+      try {
+        await destination.close();
+      } catch {
+        // The primary operation error remains authoritative; the path is unlinked below.
+      }
+      try {
+        await unlink(destinationPath);
+      } catch {
+        // Backup orchestration tracks and retries cleanup for its private sibling staging path.
+      }
     }
     throw error;
+  } finally {
+    await Promise.all(tempPaths.map((tempPath) => unlink(tempPath).catch(() => {})));
   }
 }
 
